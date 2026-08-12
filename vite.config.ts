@@ -6,7 +6,6 @@ const cloudflareConfig = {
   name: "orbit-crypto-market",
   main: "./worker/index.ts",
   compatibility_date: "2026-05-22",
-  
 };
 
 export default defineConfig({
@@ -14,11 +13,11 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 3001,
   },
-    plugins: [
-      vinext(),
-      cloudflare({
-        viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
-        config: cloudflareConfig,
-      }),
-    ],
+  plugins: [
+    vinext(),
+    cloudflare({
+      viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
+      config: cloudflareConfig,
+    }),
+  ],
 });
