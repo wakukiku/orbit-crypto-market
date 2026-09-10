@@ -27,6 +27,7 @@ type Coin = {
   last_updated: string;
 };
 type ChartPoint = { time: number; price: number; volume: number };
+type MarketFilter = "all" | "gainers" | "losers" | "favorites";
 type CoinLoreTicker = {
   id: string;
   symbol: string;
@@ -58,45 +59,6 @@ const compact = (value: number) =>
   }).format(value);
 const percent = (value: number | null) =>
   `${value != null && value > 0 ? "+" : ""}${(value ?? 0).toFixed(2)}%`;
-
-function Sparkline({
-  values,
-  positive,
-}: {
-  values: number[];
-  positive: boolean;
-}) {
-  if (!values?.length) return <span className="spark-empty">—</span>;
-  const width = 130,
-    height = 42;
-  const min = Math.min(...values),
-    max = Math.max(...values),
-    range = max - min || 1;
-  const points = values
-    .map(
-      (v, i) =>
-        `${(i / (values.length - 1)) * width},${height - ((v - min) / range) * (height - 10) - 5}`,
-    )
-    .join(" ");
-  const fill = `${points} ${width},${height} 0,${height}`;
-  return (
-    <svg
-      className="spark"
-      viewBox={`0 0 ${width} ${height}`}
-      role="img"
-      aria-label="График цены за 7 дней"
-    >
-      <polygon
-        points={fill}
-        className={positive ? "chart-fill up" : "chart-fill down"}
-      />
-      <polyline
-        points={points}
-        className={positive ? "line up" : "line down"}
-      />
-    </svg>
-  );
-}
 
 function RealMarketChart({ data, days }: { data: ChartPoint[]; days: string }) {
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
@@ -335,6 +297,47 @@ function Change({ value }: { value: number | null }) {
   );
 }
 
+function OverviewChart({ coins }: { coins: Coin[] }) {
+  const values = coins
+    .slice(0, 18)
+    .map((coin) => coin.price_change_percentage_24h ?? 0);
+  if (values.length < 2) return <div className="overview-chart-skeleton" />;
+  const width = 540;
+  const height = 150;
+  const cumulative = values.reduce<number[]>((result, value, index) => {
+    result.push((result[index - 1] ?? 50) + value);
+    return result;
+  }, []);
+  const min = Math.min(...cumulative);
+  const max = Math.max(...cumulative);
+  const range = max - min || 1;
+  const points = cumulative
+    .map(
+      (value, index) =>
+        `${(index / (cumulative.length - 1)) * width},${height - ((value - min) / range) * (height - 18) - 9}`,
+    )
+    .join(" ");
+  return (
+    <svg
+      className="overview-chart"
+      viewBox={`0 0 ${width} ${height}`}
+      aria-label="Индекс динамики ведущих активов"
+    >
+      <defs>
+        <linearGradient id="overview-fill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#a8f33d" stopOpacity="0.25" />
+          <stop offset="1" stopColor="#a8f33d" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <polygon
+        points={`${points} ${width},${height} 0,${height}`}
+        fill="url(#overview-fill)"
+      />
+      <polyline points={points} />
+    </svg>
+  );
+}
+
 export function CryptoMarket() {
   const [coins, setCoins] = useState<Coin[]>([]),
     [query, setQuery] = useState(""),
@@ -351,10 +354,12 @@ export function CryptoMarket() {
     [chartUpdated, setChartUpdated] = useState<number | null>(null);
   const [userEmail, setUserEmail] = useState<string | null>(null),
     [favorites, setFavorites] = useState<string[]>([]),
-    [favoritesOnly, setFavoritesOnly] = useState(false);
+    [favoritesOnly, setFavoritesOnly] = useState(false),
+    [marketFilter, setMarketFilter] = useState<MarketFilter>("all");
 
   const loadCoins = useCallback(async (nextPage = 1, append = false) => {
-    append ? setMore(true) : setLoading(true);
+    if (append) setMore(true);
+    else setLoading(true);
     try {
       const response = await fetch(
         `https://api.coinlore.net/api/tickers/?start=${(nextPage - 1) * 100}&limit=100`,
@@ -402,6 +407,8 @@ export function CryptoMarket() {
   }, []);
 
   useEffect(() => {
+    // Initial synchronization with the external market-data service.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     loadCoins();
     const timer = setInterval(() => loadCoins(1, false), 60000);
     return () => clearInterval(timer);
@@ -478,30 +485,61 @@ export function CryptoMarket() {
       coins.filter(
         (c) =>
           (!favoritesOnly || favorites.includes(c.id)) &&
+          (marketFilter === "all" ||
+            (marketFilter === "gainers" &&
+              (c.price_change_percentage_24h ?? 0) > 0) ||
+            (marketFilter === "losers" &&
+              (c.price_change_percentage_24h ?? 0) < 0) ||
+            (marketFilter === "favorites" && favorites.includes(c.id))) &&
           `${c.name} ${c.symbol}`
             .toLowerCase()
             .includes(query.toLowerCase().trim()),
       ),
-    [coins, query, favoritesOnly, favorites],
+    [coins, query, favoritesOnly, favorites, marketFilter],
   );
   const marketCap = coins.slice(0, 100).reduce((s, c) => s + c.market_cap, 0),
     volume = coins.slice(0, 100).reduce((s, c) => s + c.total_volume, 0);
   const gainers = coins.filter(
     (c) => (c.price_change_percentage_24h ?? 0) > 0,
   ).length;
+  const bitcoin = coins.find((coin) => coin.symbol.toLowerCase() === "btc");
+  const btcDominance =
+    marketCap && bitcoin ? (bitcoin.market_cap / marketCap) * 100 : 0;
+  const pulseScore = coins.length
+    ? Math.round((gainers / coins.length) * 100)
+    : 0;
+
+  const setFavorite = (coin: Coin) => {
+    if (!userEmail) {
+      window.dispatchEvent(new Event("orbit-open-auth"));
+      return;
+    }
+    const next = favorites.includes(coin.id)
+      ? favorites.filter((id) => id !== coin.id)
+      : [...favorites, coin.id];
+    setFavorites(next);
+    window.dispatchEvent(
+      new CustomEvent("orbit-profile-update", {
+        detail: { favorites: next },
+      }),
+    );
+  };
 
   return (
     <main>
       <header className="topbar">
         <a className="brand" href="#top" aria-label="Orbit — на главную">
           <span className="brand-mark">O</span>
-          <span>ORBIT</span>
+          <span>RBIT</span>
         </a>
         <nav aria-label="Основная навигация">
           <a
             className={!favoritesOnly ? "active" : ""}
             href="#market"
-            onClick={() => setFavoritesOnly(false)}
+            onClick={() => {
+              setFavoritesOnly(false);
+              setMarketFilter("all");
+            }}
           >
             Рынок
           </a>
@@ -513,6 +551,7 @@ export function CryptoMarket() {
                 window.dispatchEvent(new Event("orbit-open-auth"));
               else {
                 setFavoritesOnly(true);
+                setMarketFilter("all");
                 location.hash = "market";
               }
             }}
@@ -524,101 +563,135 @@ export function CryptoMarket() {
           </button>
         </nav>
         <div className="header-actions">
-          <button className="icon-button" aria-label="Уведомления">
-            ◌<span className="dot" />
-          </button>
+          <label className="header-search">
+            <span aria-hidden="true">⌕</span>
+            <input
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Поиск криптовалют…"
+              aria-label="Поиск криптовалют"
+            />
+            {query && (
+              <button onClick={() => setQuery("")} aria-label="Очистить поиск">
+                ×
+              </button>
+            )}
+          </label>
+          <span className="theme-button" aria-label="Тёмная тема">
+            ☾
+          </span>
           <AuthButton />
         </div>
       </header>
 
       <section className="hero" id="top">
-        <div className="eyebrow">
-          <span className={isLive ? "live-dot" : "live-dot paused"} />
-          {isLive
-            ? "Живые данные · обновление каждые 60 секунд"
-            : "Источник данных временно недоступен"}
-        </div>
-        <h1>
-          Весь крипторынок.
-          <br />
-          <em>В одном ритме.</em>
-        </h1>
-        <p>
-          Следите за ценами, находите активы и изучайте движение рынка без
-          лишнего шума.
-        </p>
-        <div className="market-strip" id="insights">
-          <div>
-            <span>Капитализация топ-100</span>
-            <strong>{money(marketCap, true)}</strong>
-            <small className="positive">↗ 1,8% за сутки</small>
-          </div>
-          <div>
-            <span>Объём за 24 часа</span>
-            <strong>{money(volume, true)}</strong>
-            <small>Спотовый рынок</small>
-          </div>
-          <div>
-            <span>Растут сегодня</span>
-            <strong>
-              {gainers}
-              <i> / {Math.min(coins.length, 100)}</i>
-            </strong>
-            <small>По изменению 24ч</small>
-          </div>
-          <div className="pulse-card">
-            <span className="pulse-orb" />
-            <div>
-              <span>Пульс рынка</span>
-              <strong>
-                {gainers > coins.length / 2 ? "Позитивный" : "Осторожный"}
-              </strong>
+        <div className="dashboard-grid" id="insights">
+          <article className="overview-card">
+            <div className="card-label">
+              <span>Обзор рынка</span>
+              <i className={isLive ? "live-dot" : "live-dot paused"} />
+              <b>{isLive ? "LIVE" : "OFFLINE"}</b>
             </div>
-          </div>
+            <strong className="metric-value">{money(marketCap, true)}</strong>
+            <span className="metric-caption">Общая капитализация топ-100</span>
+            <OverviewChart coins={coins} />
+            <div className="overview-periods">
+              <b>1Д</b>
+              <span>7Д</span>
+              <span>1М</span>
+              <span>1Г</span>
+              <span>ВСЕ</span>
+            </div>
+          </article>
+          <article className="metric-card dominance-card">
+            <span className="card-label">Доминирование BTC</span>
+            <strong className="metric-value">{btcDominance.toFixed(1)}%</strong>
+            <Change value={bitcoin?.price_change_percentage_24h ?? null} />
+            <div
+              className="dominance-ring"
+              style={
+                {
+                  "--dominance": `${btcDominance * 3.6}deg`,
+                } as React.CSSProperties
+              }
+            >
+              <span>₿</span>
+            </div>
+          </article>
+          <article className="metric-card volume-card">
+            <span className="card-label">Объём за 24 часа</span>
+            <strong className="metric-value">{money(volume, true)}</strong>
+            <span className="metric-caption">Спотовый рынок</span>
+            <div className="volume-bars" aria-hidden="true">
+              {coins.slice(0, 16).map((coin) => (
+                <i
+                  key={coin.id}
+                  style={{
+                    height: `${18 + Math.min(62, Math.log10(Math.max(coin.total_volume, 1)) * 5)}px`,
+                  }}
+                />
+              ))}
+            </div>
+          </article>
+          <article className="metric-card pulse-card">
+            <span className="card-label">Пульс рынка</span>
+            <div
+              className="pulse-ring"
+              style={
+                { "--pulse": `${pulseScore * 3.6}deg` } as React.CSSProperties
+              }
+            >
+              <strong>{pulseScore}</strong>
+            </div>
+            <b>
+              {pulseScore >= 55 ? "Умеренный оптимизм" : "Осторожный рынок"}
+            </b>
+          </article>
         </div>
       </section>
 
       <section className="market" id="market">
         <div className="market-head">
           <div>
-            <span className="section-kicker">
-              {favoritesOnly ? "ВАША ПОДБОРКА" : "АКТИВЫ"}
-            </span>
-            <h2>{favoritesOnly ? "Избранное" : "Криптовалюты"}</h2>
-            <p>
-              {favoritesOnly
-                ? `${favorites.length} сохранённых активов`
-                : `${coins.length} активов загружено · данные в USD`}
-            </p>
+            <h2>{favoritesOnly ? "Избранное" : "Рынок"}</h2>
           </div>
-          <label className="search">
-            <span>⌕</span>
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Найти монету или тикер"
-              aria-label="Поиск криптовалют"
-            />
-            {query && (
-              <button onClick={() => setQuery("")} aria-label="Очистить">
-                ×
+          <div className="market-filters" aria-label="Фильтры рынка">
+            {(
+              [
+                ["all", "Все"],
+                ["gainers", "Растут"],
+                ["losers", "Падают"],
+                ["favorites", "Избранное"],
+              ] as [MarketFilter, string][]
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                className={marketFilter === value ? "active" : ""}
+                onClick={() => {
+                  if (value === "favorites" && !userEmail)
+                    window.dispatchEvent(new Event("orbit-open-auth"));
+                  else setMarketFilter(value);
+                }}
+              >
+                {label}
               </button>
-            )}
-          </label>
+            ))}
+          </div>
+          <div className="market-count">Топ {Math.min(coins.length, 100)}</div>
         </div>
         <div className="table-shell">
           <table>
             <thead>
               <tr>
                 <th>#</th>
-                <th>АКТИВ</th>
-                <th>ЦЕНА</th>
-                <th>1 Ч</th>
-                <th>24 Ч</th>
-                <th>7 ДН</th>
-                <th>КАПИТАЛИЗАЦИЯ</th>
-                <th>ОБЪЁМ 24 Ч</th>
-                <th>7 ДНЕЙ</th>
+                <th>Монета</th>
+                <th>Цена</th>
+                <th>1ч %</th>
+                <th>24ч %</th>
+                <th>7д %</th>
+                <th>Капитализация</th>
+                <th>Объём (24ч)</th>
+                <th></th>
               </tr>
             </thead>
             <tbody>
@@ -634,8 +707,28 @@ export function CryptoMarket() {
                   <td className="rank">{coin.market_cap_rank}</td>
                   <td>
                     <div className="coin">
+                      <button
+                        className={
+                          favorites.includes(coin.id)
+                            ? "row-favorite active"
+                            : "row-favorite"
+                        }
+                        aria-label={
+                          favorites.includes(coin.id)
+                            ? "Удалить из избранного"
+                            : "Добавить в избранное"
+                        }
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setFavorite(coin);
+                        }}
+                      >
+                        {favorites.includes(coin.id) ? "★" : "☆"}
+                      </button>
                       <span className="coin-icon">
                         {coin.image ? (
+                          // External coin icons are supplied dynamically by CoinLore.
+                          // eslint-disable-next-line @next/next/no-img-element
                           <img src={coin.image} alt="" />
                         ) : (
                           coin.symbol.slice(0, 1).toUpperCase()
@@ -664,12 +757,12 @@ export function CryptoMarket() {
                   <td>{money(coin.market_cap, true)}</td>
                   <td>{money(coin.total_volume, true)}</td>
                   <td>
-                    <Sparkline
-                      values={coin.sparkline_in_7d?.price || []}
-                      positive={
-                        (coin.price_change_percentage_7d_in_currency ?? 0) >= 0
-                      }
-                    />
+                    <button
+                      className="row-arrow"
+                      aria-label={`Открыть ${coin.name}`}
+                    >
+                      →
+                    </button>
                   </td>
                 </tr>
               ))}
@@ -711,10 +804,10 @@ export function CryptoMarket() {
         )}
       </section>
 
-      <footer>
+      <footer id="footer">
         <a className="brand" href="#top">
           <span className="brand-mark">O</span>
-          <span>ORBIT</span>
+          <span>RBIT</span>
         </a>
         <p>
           Данные предоставлены CoinLore и CoinPaprika. Не является
@@ -726,6 +819,7 @@ export function CryptoMarket() {
       {selected && (
         <div
           className="modal-backdrop"
+          role="presentation"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setSelected(null);
           }}
@@ -746,6 +840,8 @@ export function CryptoMarket() {
             <div className="modal-title">
               <span className="coin-icon large">
                 {selected.image ? (
+                  // External coin icons are supplied dynamically by CoinLore.
+                  // eslint-disable-next-line @next/next/no-img-element
                   <img src={selected.image} alt="" />
                 ) : (
                   selected.symbol[0].toUpperCase()
@@ -889,15 +985,7 @@ export function CryptoMarket() {
                     window.dispatchEvent(new Event("orbit-open-auth"));
                     return;
                   }
-                  const next = favorites.includes(selected.id)
-                    ? favorites.filter((id) => id !== selected.id)
-                    : [...favorites, selected.id];
-                  setFavorites(next);
-                  window.dispatchEvent(
-                    new CustomEvent("orbit-profile-update", {
-                      detail: { favorites: next },
-                    }),
-                  );
+                  setFavorite(selected);
                 }}
               >
                 {favorites.includes(selected.id)
